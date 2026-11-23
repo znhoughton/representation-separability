@@ -158,3 +158,26 @@ toy_models_full.log
 # the public repository while the work is under double-blind review. Re-add it with
 # `git add -f` once the paper is accepted.
 paper/separability.qmd
+# The author block lives here too, so it follows the paper source out of the public repo.
+paper/authors.tex
+paper/.backup/
+
+# Build deliverables from render-both.sh. The camera-ready PDF and the arXiv bundle carry
+# the author names; the anonymous build is tracked as paper/separability.pdf.
+paper/*_anonymous.pdf
+paper/*_camera_ready.pdf
+paper/*_arxiv.zip
+paper/*.bbl
+paper/arxiv-staging/
+
+# Run logs at the repository root
+/*.log
+
+# Superseded or unreported data, kept on disk only. The paper reads results_*.csv
+# (scripts/toy/prepare_results.R), not the older toy_* exports; validate_measure.csv.gz
+# is the canonical copy of the two shards.
+data/*.pre-decoupling
+data/validate_measure.shard*.csv
+data/position_ablation_*.csv
+data/toy_component_*.csv
+data/toy_overlap_*.csv
