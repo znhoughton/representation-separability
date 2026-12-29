@@ -1,0 +1,186 @@
+---
+title: "Usage predictors of per-item interaction size"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+options(contrasts = c("contr.sum", "contr.sum"))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(brms)
+options(brms.backend = "cmdstanr", mc.cores = 4)
+set.seed(964)
+repo <- normalizePath(file.path(dirname(knitr::current_input(dir = TRUE)), "..", ".."))
+fit_dir <- file.path(repo, "data", "llm_usage", "fits")
+dir.create(fit_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+Data: `data/llm_usage/usage_dataset.csv` (built by `scripts/llm/usage_dataset.py`). One row per
+construction x model x layer x item. The outcome is each trained model's per-item interaction
+size. Predictors:
+
+- `opacity` (context dissimilarity): 1 - cosine of the two uses' PPMI context vectors (BabyLM corpus, no filtering).
+- `gap` (context-diversity gap): |difference in # distinct context words| between the two uses,
+  at 200 occurrences each.
+- `item_size`: the word's per-item item-effect size (cross-split, like the outcome), logged and
+  scaled within model; a covariate.
+- `log_freq`: log count of the form (all uses) in that model's own training corpus: BabyLM
+  corpus or Pile (infini-gram). No per-use split, since the Pile isn't tagged.
+
+Uses are noun/verb (POS) and subject/object (role). Layers: embedding (0, a null control: no
+context yet), middle (round(L/2)) and final.
+
+Scaling: the outcome is `scale()`d within model (each model's interaction sizes are on their own
+scale). Log frequency is centered within model but not divided by its SD, so its coefficient is
+the change in interaction (in that model's SDs) per log unit of frequency, comparable across
+families whose frequency spreads differ; opacity and gap are
+properties of the word, scaled once.
+
+```{r data}
+d <- read_csv(file.path(repo, "data", "llm_usage", "usage_dataset.csv")) %>%
+  group_by(construction, layer_type, model) %>%
+  mutate(int_s = as.numeric(scale(int_size)),
+         freq_c = as.numeric(scale(log_freq, scale = FALSE)),
+         item_s = as.numeric(scale(log(item_size)))) %>%
+  group_by(construction, layer_type) %>%
+  mutate(opacity_s = as.numeric(scale(opacity)),
+         gap_s = as.numeric(scale(gap))) %>%
+  ungroup()
+d %>% count(construction, layer_type, model) %>%
+  pivot_wider(names_from = layer_type, values_from = n)
+```
+
+Predictor correlations (final layer, one row per item and model):
+
+```{r collinearity}
+d %>% filter(layer_type == "final") %>%
+  group_by(construction) %>%
+  group_map(~ round(cor(select(.x, opacity_s, gap_s, freq_c, item_s)), 2),
+            .keep = TRUE) %>%
+  set_names(c("pos", "role"))
+```
+
+## Models
+
+Pooled: item and model random intercepts, with predictor slopes varying by model. Per model:
+the same fixed effects, one row per item. Student-t likelihood; weakly informative priors on
+the standardized scale.
+
+```{r formulas}
+# Paper names: gap_s = the context-diversity gap, opacity_s = context dissimilarity (both scaled).
+# item_s = log item-effect size, scaled within model: a covariate, so the usage effects are net of
+# how large the word's item effect is (a nonlinearity applied to alpha could otherwise produce gamma).
+f_pooled <- bf(int_s ~ opacity_s + gap_s + freq_c + item_s + (1 | item) +
+                 (1 + opacity_s + gap_s + freq_c + item_s | model))
+f_null   <- bf(int_s ~ 1 + (1 | item) + (1 | model))
+# Item-effect size alone, as the baseline for what the usage predictors add.
+f_item   <- bf(int_s ~ item_s + (1 | item) + (1 + item_s | model))
+f_single <- bf(int_s ~ opacity_s + gap_s + freq_c + item_s)
+
+pri_re <- c(prior(normal(0, 0.5), class = b),
+            prior(normal(0, 1), class = Intercept),
+            prior(student_t(3, 0, 1), class = sd),
+            prior(student_t(3, 0, 1), class = sigma),
+            prior(lkj(2), class = cor))
+pri_null <- c(prior(normal(0, 1), class = Intercept),
+              prior(student_t(3, 0, 1), class = sd),
+              prior(student_t(3, 0, 1), class = sigma))
+pri_single <- c(prior(normal(0, 0.5), class = b),
+                prior(normal(0, 1), class = Intercept),
+                prior(student_t(3, 0, 1), class = sigma))
+
+# The pooled embedding-layer fits (the null control) mix slowly: there the outcome is mostly
+# noise, so the random-slope SDs are weakly identified. They get twice the draws.
+# A fit that still shows divergent transitions is refit at a smaller step size (adapt_delta .99);
+# REFIT_STRICT lists those (cache-file name -> refit). Only role_middle__pooled needed it (1
+# divergence out of 8,000 draws at .95).
+REFIT_STRICT <- c("role_middle__pooled")
+fit_one <- function(formula, prior, data, name, iter = 4000) {
+  brm(formula, data = data, family = student(), prior = prior,
+      chains = 4, iter = iter, warmup = iter / 2, seed = 964,
+      control = list(adapt_delta = if (name %in% REFIT_STRICT) 0.99 else 0.95),
+      file = file.path(fit_dir, name), file_refit = "on_change")
+}
+```
+
+```{r fit}
+cells <- d %>% distinct(construction, layer_type)
+fits <- list()
+for (i in seq_len(nrow(cells))) {
+  cons <- cells$construction[i]; lay <- cells$layer_type[i]
+  dd <- filter(d, construction == cons, layer_type == lay)
+  key <- paste(cons, lay, sep = "_")
+  fits[[paste(key, "pooled", sep = "__")]] <- fit_one(f_pooled, pri_re, dd, paste0(key, "__pooled"),
+                                                      iter = if (lay == "embedding") 8000 else 4000)
+  fits[[paste(key, "null", sep = "__")]] <- fit_one(f_null, pri_null, dd, paste0(key, "__null"))
+  fits[[paste(key, "itemonly", sep = "__")]] <- fit_one(f_item, pri_re, dd, paste0(key, "__itemonly"),
+                                                        iter = if (lay == "embedding") 8000 else 4000)
+  for (m in unique(dd$model)) {
+    fits[[paste(key, m, sep = "__")]] <- fit_one(f_single, pri_single, filter(dd, model == m),
+                                                 paste0(key, "__", m))
+  }
+}
+```
+
+## Fixed effects
+
+Estimate, 95% credible interval (2.5th-97.5th percentile of the posterior) and P(b > 0).
+
+```{r effects}
+eff <- imap_dfr(fits[!grepl("__(null|itemonly)$", names(fits))], function(f, nm) {
+  dr <- as_draws_df(f) %>% select(starts_with("b_"), -b_Intercept)
+  tibble(fit = nm, term = sub("^b_", "", names(dr)),
+         est = map_dbl(dr, median),
+         lo = map_dbl(dr, quantile, 0.025), hi = map_dbl(dr, quantile, 0.975),
+         p_pos = map_dbl(dr, ~ mean(.x > 0)),
+         rhat_max = max(rhat(f), na.rm = TRUE),
+         divergent = sum(nuts_params(f) %>% filter(Parameter == "divergent__") %>% pull(Value)))
+}) %>%
+  separate(fit, c("cell", "fit"), sep = "__") %>%
+  separate(cell, c("construction", "layer_type"), sep = "_")
+write_csv(eff, file.path(repo, "data", "llm_usage", "usage_brms_effects.csv"))
+eff %>% filter(fit == "pooled") %>% mutate(across(est:p_pos, ~ round(.x, 2))) %>%
+  arrange(construction, factor(layer_type, c("final", "middle", "embedding")), term)
+```
+
+Per-model estimates (final layer):
+
+```{r per-model}
+eff %>% filter(layer_type == "final", fit != "pooled") %>%
+  mutate(ci = sprintf("%.2f [%.2f, %.2f]", est, lo, hi)) %>%
+  select(construction, fit, term, ci) %>%
+  pivot_wider(names_from = term, values_from = ci)
+```
+
+## Shared item variance explained
+
+SD of the item random intercept in the pooled models: with no predictors (`null`), with item-effect
+size only (`itemonly`), and with every predictor. `share_var_explained` is all predictors against
+null; `share_usage_beyond_item` is all predictors against item-effect size alone, i.e. what the
+three usage measures add.
+
+```{r item-sd}
+item_sd <- function(f) {
+  x <- as_draws_df(f)$sd_item__Intercept
+  c(est = median(x), lo = unname(quantile(x, .025)), hi = unname(quantile(x, .975)))
+}
+keys <- unique(sub("__(pooled|null)$", "", grep("__(pooled|null)$", names(fits), value = TRUE)))
+isd <- map_dfr(keys, function(k) {
+  n <- item_sd(fits[[paste0(k, "__null")]]); p <- item_sd(fits[[paste0(k, "__pooled")]])
+  it <- item_sd(fits[[paste0(k, "__itemonly")]])
+  tibble(cell = k, sd_null = n["est"], sd_itemonly = it["est"], sd_pred = p["est"],
+         share_var_explained = 1 - (p["est"] / n["est"])^2,
+         share_usage_beyond_item = 1 - (p["est"] / it["est"])^2)
+}) %>% separate(cell, c("construction", "layer_type"), sep = "_")
+write_csv(isd, file.path(repo, "data", "llm_usage", "usage_brms_item_var.csv"))
+isd %>% mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+## Diagnostics
+
+```{r diagnostics}
+map_dfr(fits, ~ tibble(max_rhat = max(rhat(.x), na.rm = TRUE),
+                       min_ess_bulk = min(posterior::summarise_draws(.x)$ess_bulk, na.rm = TRUE),
+                       divergences = sum(nuts_params(.x) %>% filter(Parameter == "divergent__") %>% pull(Value))),
+        .id = "fit") %>% arrange(desc(max_rhat))
+```

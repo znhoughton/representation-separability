@@ -1,0 +1,133 @@
+---
+title: "Is the family difference in the frequency effect one curve seen at two ranges?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+options(contrasts = c("contr.sum", "contr.sum"))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(brms)
+options(brms.backend = "cmdstanr", mc.cores = 4)
+set.seed(964)
+repo <- normalizePath(file.path(dirname(knitr::current_input(dir = TRUE)), "..", ".."))
+fit_dir <- file.path(repo, "data", "llm_usage", "fits")
+dir.create(fit_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+In `usage_brms.Rmd` the linear frequency slope (log count of the form) is positive
+in all three BabyLM models and negative in all three Pythia models at the final layer. The idea
+tested here: one non-monotonic curve of interaction size against frequency, with the BabyLM
+items sitting on the rising part and the Pythia items (the same words, counted in a much larger
+corpus) on the falling part. That is an inverted U.
+
+Two checks:
+
+1. **Within-model curvature.** Each per-model regression from `usage_brms.Rmd` plus a quadratic
+   frequency term. An inverted U predicts a negative quadratic term in both families, with the
+   peak above the BabyLM items' range and below the Pythia items' range.
+2. **Where the items sit.** Whether the two corpora place the items at different parts of the
+   frequency axis depends on what the axis is. On absolute counts (exposure) the ranges are
+   disjoint. On relative frequency they are not; see the last section.
+
+Same priors, likelihood, sampler settings and within-model scaling (frequency centered, not
+scaled) as `usage_brms.Rmd`.
+
+```{r data}
+d <- read_csv(file.path(repo, "data", "llm_usage", "usage_dataset.csv")) %>%
+  filter(layer_type != "embedding") %>%
+  group_by(construction, layer_type, model) %>%
+  mutate(int_s = as.numeric(scale(int_size)),
+         freq_c = as.numeric(scale(log_freq, scale = FALSE)),
+         item_s = as.numeric(scale(log(item_size))),
+         f_mu = mean(log_freq),
+         f_min = min(log_freq), f_max = max(log_freq)) %>%
+  group_by(construction, layer_type) %>%
+  mutate(opacity_s = as.numeric(scale(opacity)),
+         gap_s = as.numeric(scale(gap))) %>%
+  ungroup()
+```
+
+```{r fit}
+f_quad <- bf(int_s ~ opacity_s + gap_s + freq_c + item_s + I(freq_c^2))
+pri <- c(prior(normal(0, 0.5), class = b),
+         prior(normal(0, 1), class = Intercept),
+         prior(student_t(3, 0, 1), class = sigma))
+cells <- d %>% distinct(construction, layer_type, model)
+fits <- pmap(cells, function(construction, layer_type, model) {
+  brm(f_quad, data = filter(d, .data$construction == !!construction,
+                            .data$layer_type == !!layer_type, .data$model == !!model),
+      family = student(), prior = pri, chains = 4, iter = 4000, warmup = 2000, seed = 964,
+      control = list(adapt_delta = 0.95),
+      file = file.path(fit_dir, paste0(construction, "_", layer_type, "__", model, "__quad")),
+      file_refit = "on_change")
+})
+```
+
+## Linear and quadratic frequency terms
+
+`peak` is the vertex, -b1 / (2 b2), converted back to log frequency in that model's corpus. It's
+only meaningful where the quadratic term is credibly nonzero. `in_range` is the posterior
+probability that the vertex lies inside the observed range of the items' frequencies.
+
+```{r effects}
+summ <- function(x) c(est = median(x), lo = unname(quantile(x, .025)),
+                      hi = unname(quantile(x, .975)))
+res <- pmap_dfr(list(fits, seq_along(fits)), function(f, i) {
+  cl <- cells[i, ]
+  meta <- d %>% filter(construction == cl$construction, layer_type == cl$layer_type,
+                       model == cl$model) %>% slice(1)
+  dr <- as_draws_df(f)
+  b1 <- dr$b_freq_c; b2 <- dr$b_Ifreq_cE2
+  peak <- meta$f_mu - b1 / (2 * b2)
+  tibble(construction = cl$construction, layer_type = cl$layer_type, model = cl$model,
+         lin = summ(b1)["est"], lin_lo = summ(b1)["lo"], lin_hi = summ(b1)["hi"],
+         quad = summ(b2)["est"], quad_lo = summ(b2)["lo"], quad_hi = summ(b2)["hi"],
+         p_quad_neg = mean(b2 < 0),
+         peak = median(peak), f_min = meta$f_min, f_max = meta$f_max,
+         in_range = mean(peak > meta$f_min & peak < meta$f_max),
+         rhat_max = max(rhat(f), na.rm = TRUE),
+         divergent = sum(nuts_params(f) %>% filter(Parameter == "divergent__") %>% pull(Value)))
+})
+write_csv(res, file.path(repo, "data", "llm_usage", "usage_brms_quadratic.csv"))
+res %>% mutate(across(where(is.double), ~ round(.x, 2))) %>%
+  arrange(construction, factor(layer_type, c("final", "middle")), model) %>%
+  knitr::kable()
+```
+
+Model comparison, linear vs. quadratic (per model; the linear fits are the cached ones from
+`usage_brms.Rmd`). Positive `elpd_diff` favors the quadratic.
+
+```{r loo}
+lin_file <- function(cl) file.path(fit_dir, paste0(cl$construction, "_", cl$layer_type, "__",
+                                                   cl$model, ".rds"))
+cmp <- pmap_dfr(list(fits, seq_along(fits)), function(f, i) {
+  cl <- cells[i, ]
+  lin <- readRDS(lin_file(cl))
+  l_q <- loo(f); l_l <- loo(lin)
+  dd <- loo_compare(list(quad = l_q, lin = l_l))
+  sgn <- if (rownames(dd)[1] == "quad") 1 else -1
+  tibble(construction = cl$construction, layer_type = cl$layer_type, model = cl$model,
+         elpd_diff = sgn * abs(dd[2, "elpd_diff"]), se = dd[2, "se_diff"])
+})
+cmp %>% mutate(across(where(is.double), ~ round(.x, 2))) %>% knitr::kable()
+```
+
+## Where the items sit on each corpus's frequency axis
+
+Absolute log counts: the two families' ranges don't overlap, so a single curve over exposure
+can put them on opposite sides of a peak, but the data can't locate that peak except through
+the within-family curvature above.
+
+Relative frequency is each corpus's log count minus a constant (log corpus size), so within a
+family it's the same predictor as above. Whether the items occupy the same part of the
+relative-frequency axis in both corpora comes down to whether they rank the items the same way:
+
+```{r ranges}
+fr <- d %>% filter(construction == "pos", layer_type == "final") %>%
+  distinct(family, item, log_freq) %>%
+  pivot_wider(names_from = family, values_from = log_freq)
+fr %>% summarise(across(c(babylm, pythia), list(min = min, max = max, sd = sd))) %>%
+  pivot_longer(everything()) %>% mutate(value = round(value, 2))
+cor(fr$babylm, fr$pythia, method = "spearman")
+```

@@ -181,3 +181,9 @@ data/validate_measure.shard*.csv
 data/position_ablation_*.csv
 data/toy_component_*.csv
 data/toy_overlap_*.csv
+
+# Revision analyses: large or regenerable intermediates (results CSVs stay tracked)
+data/llm_usage/occurrences.pkl
+data/llm_usage/fits/
+scripts/stats/usage_brms.html
+scripts/stats/usage_brms_frequency.html
